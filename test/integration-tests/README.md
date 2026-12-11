@@ -154,6 +154,72 @@ journal file will be saved only when the test is failed. Defaults to `fail`.
 progress and only move the journal to its final location in the build directory
 (`$BUILD_DIR/test/journal`) when the test is finished.
 
+### Resolving EFI program counters in TEST-86
+
+On SMBIOS-capable test VMs, `--vm-boot-diagnostics` requests the firmware's loaded-image map from
+systemd-stub on each boot. The stub logs the relocated base, size and device path before loading the
+kernel, then logs the inner kernel's address once it is loaded. It does not expose the map in
+confidential VMs. On the Secure Boot key-enrollment boot, systemd-boot prints the firmware image map
+itself, marks entry to and return from the two-second key wait, and logs immediately before requesting
+the cold reset. QEMU logs CPU resets independently of guest output.
+
+The host collects two vCPU samples with instructions at the sampled PCs and QEMU/swtpm backtraces
+after two minutes without new journal entries. It also collects a final snapshot about a minute before
+the Meson timeout, even if the journal is empty or still growing. When overriding Meson's
+`--timeout-multiplier` locally, set `TEST_TIMEOUT_MULTIPLIER` to the same value (CI does this automatically).
+A nonpositive multiplier disables the final snapshot, not the inactivity diagnostics.
+
+The failed CI job reports matching images and offsets. To repeat the lookup with the full Meson log
+from the failure artifact:
+
+```shell
+python3 tools/qemu_monitor.py --resolve-efi-pcs meson-logs/testlog-integration.txt
+```
+
+On x86-64, a sample briefly pauses a running VM so the PC, registers and stack word describe the same
+instruction. At the observed OVMF byte-write helper (`mov [rcx], dl; ret`), it records the destination
+`RCX`, its TPM TIS locality and register offset if applicable, and the 64-bit return address at `[RSP]`.
+The helper is recognized from raw instruction bytes even when QEMU has no disassembler. The report
+resolves the return address against the same boot's EFI map when available. It points **after** the
+call instruction. The sampler does not dump TPM payload bytes or the rest of the guest stack.
+
+An OVMF `FvFile(GUID)` identifies the module by the `FILE_GUID` in its EDK2 `.inf` file. The reported
+offset is the sampled PC minus the image base, not an absolute address to reuse on another boot.
+
+### Timing TPM commands in TEST-86
+
+`TEST_TPM_TIMING=1` starts a PID-scoped `bpftrace` alongside the x86-64 diagnostic VM (enabled in
+Fedora, Arch and Ubuntu VM jobs in the debug workflow). It requires host tracing privileges, QEMU's
+`qemu:tpm_tis_mmio_write` and `qemu:tpm_tis_mmio_write_data2send` USDT probes, and the QEMU backend
+dispatch and TIS completion symbols. The VM does not wait for tracing to attach. The tracer starts
+measuring at the first reset, abort or completion it observes so it cannot mistake a partial command
+for a whole one. A reset or abort discards the in-flight timing.
+
+The per-attempt `meson-logs/TEST-86-MULTI-PROFILE-UKI-1-tpm-timing.log` is included in the existing
+failure artifact and includes tracer errors if attachment failed. `fifo_to_go_us` measures the time
+from the first accepted FIFO write to the `STS_GO` register write that dispatched that command.
+`go_to_complete_us` runs from the same write to QEMU's
+TIS backend completion callback, including worker scheduling and delivery of the response to QEMU.
+It is **not** time spent exclusively inside swtpm. A final `first_fifo_ns` without `go_ns`, or
+`go_ns` without `complete_ns`, locates an unfinished transfer. The trace never logs payload bytes.
+
+To check probe support and validate both intervals on the host, run this from the repository root in
+a privileged shell. It starts a disposable QEMU and swtpm (no guest image or hardware TPM required),
+introduces a 125 ms FIFO delay and a separate 250 ms backend delay, and checks both measurements:
+
+```shell
+python3 test/test-qemu-tpm-timing.py
+```
+
+To attach to an existing VM instead, run in a privileged host shell, substituting its numeric QEMU PID:
+
+```shell
+python3 tools/qemu_monitor.py --trace-tpm QEMU_PID
+```
+
+Stop with Ctrl-C to see the summary. Do not start a second tracer if `TEST_TPM_TIMING=1` is already
+collecting timings for that VM.
+
 ## Confidential computing (coco) tests
 
 Tests that exercise systemd inside a confidential VM (currently `TEST-94-COCO`)

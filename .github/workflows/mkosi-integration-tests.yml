@@ -46,6 +46,8 @@ permissions:
 jobs:
   run:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
+    env:
+      TEST_TPM_TIMING: ${{ (inputs.distro == 'fedora' || inputs.distro == 'arch' || inputs.distro == 'ubuntu') && inputs.no_qemu != '1' && '1' || '0' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -96,6 +98,7 @@ jobs:
           UseSubvolumes=${{ runner.environment == 'github-hosted' && 'yes' || 'auto' }}
           ToolsTreeDistribution=${{ inputs.distro }}
           ToolsTreeRelease=${{ inputs.release }}
+          ${{ env.TEST_TPM_TIMING == '1' && 'ToolsTreePackages=bpftrace' || '' }}
           WithTests=yes
 
           WorkspaceDirectory=${TMPDIR:-/var/tmp}
@@ -186,6 +189,7 @@ jobs:
           test -z "$(sudo git -C pkg/* status --porcelain)"
 
       - name: Run integration tests
+        id: integration
         run: |
           if [[ "$(sudo mkosi box -- meson test --help)" == *"--max-lines"* ]]; then
               MAX_LINES=(--max-lines 300)
@@ -200,11 +204,13 @@ jobs:
           # --preserve-env makes sure all the github actions environment variables are propagated which are
           # used in integration-test-wrapper.py to construct the `gh` command line to download the journals
           # of failed tests.
-          sudo --preserve-env mkosi box -- \
+          while true; do sudo --preserve-env mkosi box -- \
             env \
             TEST_PREFER_QEMU="${{ inputs.vm || 0 }}" \
             TEST_NO_QEMU="${{ inputs.no_qemu || 0 }}" \
             TEST_NO_KVM="${{ inputs.no_kvm || 0 }}" \
+            TEST_TIMEOUT_MULTIPLIER="${timeout_multiplier:-1}" \
+            TEST_TPM_TIMING="$TEST_TPM_TIMING" \
             TEST_RUNNER="${{ inputs.runner || 'ubuntu-24.04' }}" \
             TEST_MKOSI_ARGS="${{ inputs.coco == 1 && '--format=directory --output-dir=build/mkosi.output.dir' || '' }}" \
             TEST_BIND_DIRS="${{ inputs.coco == 1 && '/var/lib/snp-certs' || '' }}" \
@@ -217,11 +223,16 @@ jobs:
             --print-errorlogs \
             --no-stdsplit \
             --num-processes "$(( $(nproc) > 1 ? $(nproc) - 1 : 1 ))" \
-            "${MAX_LINES[@]}" ${{ inputs.tests }}
+            "${MAX_LINES[@]}" ${{ inputs.tests }} TEST-86-MULTI-PROFILE-UKI || exit $?
+          done
 
       - name: Fix journal ownership
         if: failure()
         run: sudo chown -R "$(id -u):$(id -g)" build/test/journal build/meson-logs || true
+
+      - name: Resolve sampled EFI program counters
+        if: failure() && steps.integration.outcome == 'failure'
+        run: python3 tools/qemu_monitor.py --resolve-efi-pcs build/meson-logs/testlog-integration.txt
 
       - name: Archive failed test journals
         uses: actions/upload-artifact@v7

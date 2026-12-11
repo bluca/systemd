@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include "device-path-util.h"
 #include "efi-log.h"
 #include "efi-string-table.h"
+#include "proto/debug-image-info.h"
 #include "proto/rng.h"
 #include "smbios.h"
+#include "string-util.h"
 #include "util.h"
 #include "vmm.h"
 
@@ -72,6 +75,56 @@ void log_set_max_level_from_smbios(void) {
         r = log_set_max_level_from_string(level_str);
         if (r < 0)
                 log_warning("Failed to parse log level '%s', ignoring.", level_str);
+}
+
+bool efi_boot_diagnostics_enabled(void) {
+        static int cache = -1;
+
+        if (cache < 0)
+                cache = !is_confidential_vm() &&
+                        streq8(smbios_find_oem_string("io.systemd.stub.debug-image-map=", /* after= */ NULL), "1");
+        return cache;
+}
+
+void log_efi_image_range(const void *base, uint64_t size, const char16_t *name) {
+        if (efi_boot_diagnostics_enabled())
+                printf("EFI image: %p+%#" PRIx64 " %ls\n", base, size, name);
+}
+
+void log_efi_image_map(const EFI_LOADED_IMAGE_PROTOCOL *stub) {
+        if (!efi_boot_diagnostics_enabled())
+                return;
+
+        printf("EFI image map: begin\n");
+        /* Shim need not register the stub in the firmware's debug image table. */
+        if (stub)
+                log_efi_image_range(stub->ImageBase, stub->ImageSize, u"systemd-stub");
+
+        const EFI_DEBUG_IMAGE_INFO_TABLE_HEADER *table = find_configuration_table(MAKE_GUID_PTR(EFI_DEBUG_IMAGE_INFO_TABLE));
+        if (!table || !table->EfiDebugImageInfoTable ||
+            FLAGS_SET(table->UpdateStatus, EFI_DEBUG_IMAGE_INFO_UPDATE_IN_PROGRESS)) {
+                printf("EFI image map: firmware debug image table unavailable\n");
+                return;
+        }
+
+        FOREACH_ARRAY(entry, table->EfiDebugImageInfoTable, table->TableSize) {
+                if (!entry->ImageInfoType || *entry->ImageInfoType != EFI_DEBUG_IMAGE_INFO_TYPE_NORMAL)
+                        continue;
+
+                const EFI_LOADED_IMAGE_PROTOCOL *li = entry->NormalImage->LoadedImageProtocolInstance;
+                if (!li || li == stub || !li->ImageBase || li->ImageSize == 0)
+                        continue;
+
+                _cleanup_free_ char16_t *name = NULL;
+                if (li->FilePath) {
+                        EFI_STATUS err = device_path_to_str(li->FilePath, &name);
+                        if (err != EFI_SUCCESS)
+                                printf_status(err, "EFI image map: cannot format device path for %p: %m\n", li->ImageBase);
+                }
+
+                log_efi_image_range(li->ImageBase, li->ImageSize, isempty(name) ? u"<no device path>" : name);
+        }
+        printf("EFI image map: end\n");
 }
 
 void freeze(void) {

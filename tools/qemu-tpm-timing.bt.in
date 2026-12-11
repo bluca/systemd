@@ -1,0 +1,78 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
+
+/* qemu_monitor.py substitutes the target's /proc/PID/exe and passes its PID as $1. QEMU permits one
+ * TPM per VM and one outstanding request. The completion callback need not run on the vCPU thread. */
+usdt:QEMU_EXE:qemu:tpm_tis_mmio_write
+/pid == $1 && @first && !@go && (arg1 & 0xfff) == 0x18/
+{
+    /* Only inspect the STS control bits. Never fetch the value of a FIFO write. */
+    if ((arg2 & 0x62) == 0x20) {
+        @go_write = nsecs;
+    }
+}
+
+usdt:QEMU_EXE:qemu:tpm_tis_mmio_write_data2send
+/pid == $1 && @sync && !@first/
+{
+    @first = nsecs;
+    @seq++;
+    printf("TPM-TIS #%llu first_fifo_ns=%llu\n", @seq, @first);
+}
+
+/* Latch the time of the register write only if QEMU actually dispatched the command. */
+uprobe:QEMU_EXE:tpm_backend_deliver_request
+/pid == $1 && @first && @go_write/
+{
+    @go = @go_write;
+    printf("TPM-TIS #%llu go_ns=%llu fifo_to_go_us=%llu\n", @seq, @go, (@go - @first) / 1000);
+}
+
+uprobe:QEMU_EXE:tpm_tis_request_completed
+/pid == $1/
+{
+    $done = nsecs;
+    if (@go) {
+        @completed++;
+        printf("TPM-TIS #%llu complete_ns=%llu fifo_to_go_us=%llu go_to_complete_us=%llu backend_rc=%d\n",
+               @seq, $done, (@go - @first) / 1000, ($done - @go) / 1000, (int32)arg1);
+    } else {
+        printf("TPM-TIS completion without a complete trace; no timings\n");
+    }
+    @sync = 1;
+    @first = 0;
+    @go_write = 0;
+    @go = 0;
+}
+
+usdt:QEMU_EXE:qemu:tpm_tis_mmio_write_init_abort,
+usdt:QEMU_EXE:qemu:tpm_tis_abort,
+uprobe:QEMU_EXE:tpm_tis_reset
+/pid == $1/
+{
+    if (@first) {
+        printf("TPM-TIS #%llu interrupted by abort/reset; no completion timing\n", @seq);
+    }
+    @sync = 1;
+    @first = 0;
+    @go_write = 0;
+    @go = 0;
+}
+
+END
+{
+    printf("TPM-TIS trace ended: completed=%llu\n", @completed);
+    if (!@completed) {
+        printf("TPM-TIS no complete command measured\n");
+    }
+    if (@first && !@go) {
+        printf("TPM-TIS #%llu still waiting for STS_GO at trace end\n", @seq);
+    } else if (@go) {
+        printf("TPM-TIS #%llu still waiting for backend completion at trace end\n", @seq);
+    }
+    clear(@sync);
+    clear(@first);
+    clear(@go_write);
+    clear(@go);
+    clear(@seq);
+    clear(@completed);
+}

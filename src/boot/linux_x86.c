@@ -181,6 +181,7 @@ EFI_STATUS linux_exec_efi_handover(
         boot_params->hdr.ramdisk_size = initrd->iov_len;
         boot_params->ext_ramdisk_size = ((uint64_t) initrd->iov_len) >> 32;
 
+        log_efi_image_range(linux_buffer, MAX(kernel_size_in_memory, kernel->iov_len), u"Linux x86 handover kernel");
         log_wait();
 
         /* The handover entry does not return: flush the coverage counters before handing off. */

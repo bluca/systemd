@@ -410,6 +410,15 @@ endif
 ############################################################
 
 if want_tests != 'false'
+        test('test-efi-image-map', python,
+             args : files('test-efi-image-map.py', '../tools/qemu_monitor.py'),
+             suite : 'boot')
+        test('test-qemu-mmio-snapshot', python,
+             args : files('test-qemu-mmio-snapshot.py', '../tools/qemu_monitor.py'),
+             suite : 'boot')
+        test('test-vm-boot-diagnostics', python,
+             args : files('test-vm-boot-diagnostics.py', 'integration-tests/integration-test-wrapper.py'),
+             suite : 'boot')
         subdir('integration-tests')
 endif
 
