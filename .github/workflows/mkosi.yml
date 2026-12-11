@@ -11,6 +11,7 @@ on:
   push:
     branches:
       - v[0-9]+-stable
+      - dbg
     paths:
       - "**"
       - "!README*"
@@ -69,10 +70,6 @@ jobs:
   ci:
     # Don't run on pushes to forks, only on pushes to the upstream repositories.
     # The scheduled run is for the main branch, so it only runs in the main repository.
-    if: >
-      github.event_name == 'pull_request' ||
-      (github.event_name == 'push' && github.repository == 'systemd/systemd') ||
-      (github.event_name == 'schedule' && github.repository == 'systemd/systemd')
     strategy:
       fail-fast: false
       matrix:
@@ -116,6 +113,7 @@ jobs:
 
     uses: ./.github/workflows/mkosi-integration-tests.yml
     with:
+      capture_stall: ${{ github.ref == 'refs/heads/dbg' }}
       distro: ${{ matrix.distro }}
       release: ${{ matrix.release }}
       runner: ${{ matrix.runner }}

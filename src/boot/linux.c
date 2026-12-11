@@ -97,6 +97,8 @@ static EFI_STATUS load_via_boot_services(
                 return err == EFI_UNSUPPORTED ? EFI_LOAD_ERROR : err;
         }
 
+        log_efi_image_range(loaded_image->ImageBase, loaded_image->ImageSize, u"Linux EFI kernel");
+
         if (cmdline) {
                 loaded_image->LoadOptions = (void *) cmdline;
                 loaded_image->LoadOptionsSize = strsize16(loaded_image->LoadOptions);
@@ -358,6 +360,7 @@ EFI_STATUS linux_exec(
         parent_loaded_image->FilePath = &kernel_file_path->memmap_path.Header;
         parent_loaded_image->ImageBase = loaded_kernel;
         parent_loaded_image->ImageSize = kernel_size_in_memory;
+        log_efi_image_range(loaded_kernel, kernel_size_in_memory, u"Linux EFI kernel");
 
         if (cmdline) {
                 parent_loaded_image->LoadOptions = (void *) cmdline;

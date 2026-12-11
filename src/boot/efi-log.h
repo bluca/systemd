@@ -3,6 +3,7 @@
 
 #include "efi.h"
 #include "efi-string.h"
+#include "proto/loaded-image.h"
 #include "proto/simple-text-io.h"       /* IWYU pragma: keep */
 
 #if defined(__has_attribute) &&                                        \
@@ -37,6 +38,9 @@ LogLevel log_get_max_level(void) _pure_;
 int log_set_max_level(LogLevel level);
 int log_set_max_level_from_string(const char *e);
 void log_set_max_level_from_smbios(void);
+bool efi_boot_diagnostics_enabled(void);
+void log_efi_image_map(const EFI_LOADED_IMAGE_PROTOCOL *stub);
+void log_efi_image_range(const void *base, uint64_t size, const char16_t *name);
 
 _noreturn_ void freeze(void);
 void log_wait(void);

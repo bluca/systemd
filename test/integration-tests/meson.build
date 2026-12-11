@@ -28,6 +28,7 @@ integration_test_template = {
         'hide-hypervisor' : false,
         'exit-code' : 123,
         'vm' : false,
+        'vm-boot-diagnostics' : false,
         'coredump-exclude-regex' : '',
         'sanitizer-exclude-regex' : '',
         'rtc' : false,
@@ -137,6 +138,10 @@ foreach integration_test : integration_tests
 
         if integration_test['vm']
                 integration_test_args += ['--vm']
+        endif
+
+        if integration_test['vm-boot-diagnostics']
+                integration_test_args += ['--vm-boot-diagnostics', '--test-timeout', integration_test['timeout'].to_string()]
         endif
 
         if integration_test['rtc']
