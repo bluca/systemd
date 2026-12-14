@@ -5,7 +5,6 @@ integration_tests += [
                 'name' : fs.name(meson.current_source_dir()),
                 'storage' : 'persistent',
                 'vm' : true,
-                'vm-boot-diagnostics' : true,
                 'firmware' : 'auto',
                 'tpm' : true,
                 'cmdline' : integration_test_template['cmdline'] + [

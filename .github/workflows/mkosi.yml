@@ -68,8 +68,13 @@ permissions:
 
 jobs:
   ci:
-    # Don't run on pushes to forks, only on pushes to the upstream repositories.
+    # Also allow the TEST-86 experiment on the dbg branch of the fork.
     # The scheduled run is for the main branch, so it only runs in the main repository.
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && (github.repository == 'systemd/systemd' ||
+       (github.repository == 'bluca/systemd' && github.ref == 'refs/heads/dbg'))) ||
+      (github.event_name == 'schedule' && github.repository == 'systemd/systemd')
     strategy:
       fail-fast: false
       matrix:
@@ -113,7 +118,7 @@ jobs:
 
     uses: ./.github/workflows/mkosi-integration-tests.yml
     with:
-      capture_stall: ${{ github.ref == 'refs/heads/dbg' }}
+      tests: ${{ github.ref == 'refs/heads/dbg' && 'TEST-86-MULTI-PROFILE-UKI' || '' }}
       distro: ${{ matrix.distro }}
       release: ${{ matrix.release }}
       runner: ${{ matrix.runner }}

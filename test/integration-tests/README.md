@@ -72,6 +72,12 @@ mkosi in the systemd reposistory, so any local modifications to the mkosi
 configuration (e.g. in `mkosi/mkosi.local.conf`) are automatically picked up and used
 by the integration tests as well.
 
+On pushes to `bluca/systemd`'s `dbg` branch, the glibc KVM jobs build
+[bluca/qemu's `iouring_hang` branch](https://gitlab.com/bluca/qemu/-/tree/iouring_hang) inside their
+mkosi tools tree. Before running TEST-86, each job checks that `mkosi vm` reports the built commit.
+It then runs the unmodified test serially, stopping on failure, after 50 boots, or before starting
+another boot past the three-hour budget. The normal per-test timeout and disk I/O settings are unchanged.
+
 ## Iterating on an integration test
 
 To iterate on an integration test, let's first get a shell in the integration test environment by running
@@ -153,161 +159,6 @@ journal file will be saved only when the test is failed. Defaults to `fail`.
 `TEST_JOURNAL_USE_TMP=1`: Write test journal to `/tmp` while the test is in
 progress and only move the journal to its final location in the build directory
 (`$BUILD_DIR/test/journal`) when the test is finished.
-
-### Resolving EFI program counters in TEST-86
-
-On SMBIOS-capable test VMs, `--vm-boot-diagnostics` requests the firmware's loaded-image map from
-systemd-stub on each boot. The stub logs the relocated base, size and device path before loading the
-kernel, then logs the inner kernel's address once it is loaded. It does not expose the map in
-confidential VMs. On the Secure Boot key-enrollment boot, systemd-boot prints the firmware image map
-itself, marks entry to and return from the two-second key wait, and logs immediately before requesting
-the cold reset. QEMU logs CPU resets independently of guest output.
-
-The host collects two vCPU samples with instructions at the sampled PCs and QEMU/swtpm backtraces
-after two minutes without new journal entries. It also collects a final snapshot about a minute before
-the Meson timeout, even if the journal is empty or still growing. When overriding Meson's
-`--timeout-multiplier` locally, set `TEST_TIMEOUT_MULTIPLIER` to the same value (CI does this automatically).
-A nonpositive multiplier disables the final snapshot, not the inactivity diagnostics.
-
-The failed CI job reports matching images and offsets. To repeat the lookup with the full Meson log
-from the failure artifact:
-
-```shell
-python3 tools/qemu_monitor.py --resolve-efi-pcs meson-logs/testlog-integration.txt
-```
-
-On x86-64, a sample briefly pauses a running VM so the PC, registers and stack word describe the same
-instruction. At the observed OVMF byte-write helper (`mov [rcx], dl; ret`), it records the destination
-`RCX`, its TPM TIS locality and register offset if applicable, and the 64-bit return address at `[RSP]`.
-The helper is recognized from raw instruction bytes even when QEMU has no disassembler. The report
-resolves the return address against the same boot's EFI map when available. It points **after** the
-call instruction. The sampler does not dump TPM payload bytes or the rest of the guest stack.
-
-An OVMF `FvFile(GUID)` identifies the module by the `FILE_GUID` in its EDK2 `.inf` file. The reported
-offset is the sampled PC minus the image base, not an absolute address to reuse on another boot.
-
-### Do QMP status queries unstick TEST-86?
-
-Set `TEST_QMP_PROBE_ARM=none` or `status` to replace the normal watchdog for a non-interactive
-TEST-86 VM. Both arms check the guest journal cursor and mark 120 and 240 seconds of the **same**
-inactivity. `none` samples host thread state through procfs: QEMU has the same monitor socket, but
-the watchdog never connects to it. `status` connects and issues `query-status` at each checkpoint. Neither arm
-reads registers, pauses the VM, attaches GDB, starts bpftrace, or takes a final snapshot. New
-journal entries rearm both checkpoints; a failed query is reported, not retried.
-
-The earlier `pc` arm remains available locally: it behaves like `status`, but also reads the live
-`$pc` of vCPU 0 at the second checkpoint. Leaving the variable unset selects the normal watchdog,
-not the passive control.
-
-To repeat the earlier paired experiment locally with the same runner and built test image:
-
-```shell
-TEST_QMP_PROBE_ARM=none TEST_TPM_TIMING=0 meson test -C build --setup=integration --logbase=qmp-none TEST-86-MULTI-PROFILE-UKI
-TEST_QMP_PROBE_ARM=status TEST_TPM_TIMING=0 meson test -C build --setup=integration --logbase=qmp-status TEST-86-MULTI-PROFILE-UKI
-python3 tools/qemu_monitor.py --report-probe-trial build/meson-logs/qmp-none-integration.txt
-python3 tools/qemu_monitor.py --report-probe-trial build/meson-logs/qmp-status-integration.txt
-```
-
-The timeline brackets receipt of Linux console output between host monotonic timestamps, normally
-five seconds apart. Starting at the 120-second checkpoint, compare when Linux output or journal
-progress resumes after the status query versus the passive marker. Only stalls that persist to
-240 seconds contribute a second observation. A run that never reaches a checkpoint does not test
-the effect of a query.
-
-### Capturing a delayed TPM completion in TEST-86
-
-The `dbg` mkosi workflow uses the full distribution matrix and normal Meson deadlines. QEMU-enabled jobs
-repeat TEST-86 until a real test failure, 50 boots, or a three-hour iteration budget. A `TEST_NO_QEMU`
-job runs its normal skip once. The first boot verifies the `no-io-uring` fallback, the second tests
-`auto`, and every third boot uses the **original** disk and QEMU configuration, untraced. The
-comparison order reverses each round. Neither arm opens QMP, pauses the guest, or attaches GDB.
-A healthy boot is not a failure just because nothing stalled.
-
-[Upstream QEMU issue 4581](https://gitlab.com/qemu-project/qemu/-/work_items/4581) reports firmware TPM
-stalls with the GLib/io_uring FD monitor introduced in QEMU 10.2, but not when QEMU falls back to
-epoll. TEST-86 observed a ~65s wait **after** the TPM worker returned. To test whether the same backend
-explains that wait, `TEST_QEMU_FDMON=auto|no-io-uring` uses the same QEMU binary and `file.aio=threads`
-in both comparison boots. mkosi otherwise explicitly requires io_uring for its disks. Only the latter
-boot makes `io_uring_setup` return `EPERM`, only in the QEMU process. No host sysctl, other process,
-or guest policy changes. If this control is unavailable the job still runs the native configuration.
-Working BPF probes are used on **both** comparison boots, or neither. Procfs reports ring descriptors
-and SQ/CQ positions; the trace identifies the FD monitor actually called on the TPM AioContext. An
-open eventpoll descriptor is not by itself proof that the TPM used epoll.
-
-For a local comparison, install the launcher in the **Meson build directory used to build the image**,
-as CI does: `install -m755 test/integration-tests/test-86-qemu.py build/qemu-system-x86_64`.
-The Meson `mkosi` target already saves this directory in `ExtraSearchPaths=`. Passing a different
-`--extra-search-path` when booting a previously built image does not override its saved setting.
-Without `TEST_QEMU_FDMON`, the launcher execs the real QEMU without changing its arguments.
-CI checks the requested mode, launcher marker and actual descriptor inventory on every comparison boot,
-independently of bpftrace. Invalid evidence stops the job; a verified `auto` with no io_uring descriptors
-leaves only native boots to run.
-
-`TEST_QMP_PROBE_ARM=capture` with `TEST_TPM_TIMING=1` traces the VM by PID from startup. After a TPM
-worker returns, QEMU's thread pool schedules its completion bottom half (BH). The trace follows the
-worker's call to `qemu_bh_schedule()`, including whether it calls `event_notifier_set()` and the result,
-the first dispatch of the matching pool BH, removal of the **specific TPM request** from that pool,
-and the TIS callback. An omitted notifier call is not itself a lost wakeup: QEMU need not write the
-eventfd when its event loop is not sleeping.
-
-If delivery is still pending after two seconds, bpftrace records the main thread's current poll start
-and timeout, and its **last** blocking scheduler stack (not necessarily its current stack). The wrapper
-then samples QEMU/swtpm thread state, wait channels, scheduler accounting and kernel stacks from procfs,
-plus the notifier's eventfd count if the worker wrote one. A second sample at ten seconds distinguishes
-a thread still asleep from one consuming CPU or stuck on a run queue. Timestamps use `CLOCK_MONOTONIC`.
-Both arms also sample a quiet startup at 30 seconds and journal inactivity at 120 and 240 seconds,
-so a hang before the first TPM command or on a host without BPF still leaves evidence.
-
-The `stall-capture` artifact includes per-attempt logs even on success. To replay a traced boot:
-
-```shell
-cat meson-logs/test86-capture-auto-2-integration.txt meson-logs/test86-capture-auto-2-tpm.log |
-    python3 tools/qemu_monitor.py --report-stall-capture /dev/stdin
-```
-
-The report measures worker return to callback even when the guest made journal progress and no live
-snapshot was taken. Times for the intermediate steps are relative to that worker return. A callback
-can race the scheduling function's return, and a pool BH already dispatching other work can pick up
-the request. Missing probes are not evidence of a particular wait. Exit 77 means no overdue handoff,
-not a failed TEST-86.
-
-### Timing TPM commands in TEST-86
-
-`TEST_TPM_TIMING=1` starts a PID-scoped `bpftrace` alongside the x86-64 diagnostic VM. The `dbg`
-matrix requests bpftrace in the KVM tools trees except Nura, and checks whether each can trace its
-packaged QEMU before enabling it. This requires host tracing privileges, QEMU's
-`qemu:tpm_tis_mmio_write` and `qemu:tpm_tis_mmio_write_data2send` USDT probes, and the QEMU backend
-dispatch, worker, AIO and TIS completion symbols and thread-pool submit/complete USDT probes. Backend lifecycle events are recorded
-independently of FIFO timing, including the worker TID. FIFO timing starts at the first reset, abort or
-completion observed so the tracer cannot mistake a partial command for a whole one. A reset or abort
-discards the in-flight FIFO timing.
-
-The per-attempt `meson-logs/TEST-86-MULTI-PROFILE-UKI-1-tpm-timing.log` is included in the existing
-failure artifact and includes tracer errors if attachment failed. `fifo_to_go_us` measures the time
-from the first accepted FIFO write to the `STS_GO` register write that dispatched that command.
-`go_to_complete_us` runs from the same write to QEMU's
-TIS backend completion callback, including worker scheduling and delivery of the response to QEMU.
-It is **not** time spent exclusively inside swtpm. A final `first_fifo_ns` without `go_ns`, or
-`go_ns` without `complete_ns`, locates an unfinished transfer. The trace never logs payload bytes.
-
-To check probe support and validate both intervals on the host, run this from the repository root in
-a privileged shell. It starts a disposable QEMU and swtpm (no guest image or hardware TPM required),
-introduces a 125 ms FIFO delay and holds swtpm for 250 ms after worker entry. In **this disposable
-fixture only**, it stops the QEMU main thread while allowing the worker to return and post its BH;
-it waits for the two-second overdue marker before resuming the main thread and checking delivery:
-
-```shell
-python3 test/test-qemu-tpm-timing.py
-```
-
-To attach to an existing VM instead, run in a privileged host shell, substituting its numeric QEMU PID:
-
-```shell
-python3 tools/qemu_monitor.py --trace-tpm QEMU_PID
-```
-
-Stop with Ctrl-C to see the summary. Do not start a second tracer if `TEST_TPM_TIMING=1` is already
-collecting timings for that VM.
 
 ## Confidential computing (coco) tests
 

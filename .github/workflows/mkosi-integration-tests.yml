@@ -39,19 +39,18 @@ on:
       tests:
         description: Space-separated names of the integration tests to run, all if empty
         type: string
-      capture_stall:
-        description: Exercise TEST-86 and collect passive diagnostics for delayed TPM completions
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   run:
+    if: github.ref != 'refs/heads/dbg' || inputs.libc != 'musl'
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     env:
-      TEST_TPM_TIMING: ${{ inputs.capture_stall && inputs.distro != 'nura' && inputs.no_qemu != '1' && inputs.no_kvm != '1' && '1' || '0' }}
+      TEST_FIXED_QEMU: >-
+        ${{ github.event_name == 'push' && github.repository == 'bluca/systemd' && github.ref == 'refs/heads/dbg' &&
+            inputs.tests == 'TEST-86-MULTI-PROFILE-UKI' && inputs.no_qemu != '1' && inputs.no_kvm != '1' && '1' || '0' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -102,7 +101,6 @@ jobs:
           UseSubvolumes=${{ runner.environment == 'github-hosted' && 'yes' || 'auto' }}
           ToolsTreeDistribution=${{ inputs.distro }}
           ToolsTreeRelease=${{ inputs.release }}
-          ${{ env.TEST_TPM_TIMING == '1' && 'ToolsTreePackages=bpftrace' || '' }}
           WithTests=yes
 
           WorkspaceDirectory=${TMPDIR:-/var/tmp}
@@ -138,36 +136,8 @@ jobs:
       - name: Show image summary
         run: mkosi summary
 
-      - name: Install host pefile for openSUSE tools
-        if: runner.environment == 'github-hosted' && inputs.distro == 'opensuse' && env.TEST_TPM_TIMING == '1'
-        # bpftrace pulls a kernel into this tools tree. mkosi identifies it with the host's Python
-        # before the tools tree itself is available.
-        run: sudo apt-get install --assume-yes --no-install-recommends python3-pefile
-
       - name: Build tools tree
-        run: |
-          if [[ "${{ inputs.capture_stall }}" != true || "${{ inputs.no_qemu }}" == 1 || "${{ inputs.no_kvm }}" == 1 ]]; then
-              sudo mkosi -f box -- true
-              exit
-          fi
-
-          # Some distro QEMUs omit probes or local symbols. Still run their VMs, without touching QMP.
-          rc=0
-          sudo mkosi -f box -- sh -c '
-              python3 test/integration-tests/test-86-qemu.py --check-filter || exit 78
-              command -v bpftrace >/dev/null || exit 77
-              python3 test/test-qemu-tpm-timing.py || exit 77
-          ' || rc=$?
-          case "$rc" in
-              0) echo TEST_TPM_TIMING=1 >>"$GITHUB_ENV"; echo TEST_FDMON_PAIR=1 >>"$GITHUB_ENV" ;;
-              77)
-                  echo "::warning::TPM tracing unavailable; comparing backends with passive host diagnostics"
-                  echo TEST_TPM_TIMING=0 >>"$GITHUB_ENV"; echo TEST_FDMON_PAIR=1 >>"$GITHUB_ENV" ;;
-              78)
-                  echo "::warning::QEMU backend control unavailable; keeping the native configuration"
-                  echo TEST_TPM_TIMING=0 >>"$GITHUB_ENV" ;;
-              *) exit "$rc" ;;
-          esac
+        run: sudo mkosi -f box -- true
 
       - name: Configure meson
         run: |
@@ -198,13 +168,43 @@ jobs:
               --output build/mkosi.output/ovmf_vars_shim.fd
           fi
 
-      - name: Build image
+      - name: Build QEMU with the io_uring fix
+        if: env.TEST_FIXED_QEMU == '1'
         run: |
-          if [[ "${TEST_FDMON_PAIR:-0}" == 1 ]]; then
-              # The Meson mkosi target already records its build directory in ExtraSearchPaths.
-              sudo install -m755 test/integration-tests/test-86-qemu.py build/qemu-system-x86_64
-          fi
-          sudo mkosi box -- meson compile -C build mkosi
+          sudo mkosi box -- bash -eu -c '
+              out=$(realpath build)
+              git clone --depth=1 --single-branch --branch=iouring_hang https://gitlab.com/bluca/qemu.git "$out/qemu-src"
+              cd "$out/qemu-src"
+              revision=$(git rev-parse HEAD)
+              echo "Building QEMU iouring_hang at $revision"
+              ./configure \
+                  --prefix=/usr \
+                  --target-list=x86_64-softmmu \
+                  --without-default-features \
+                  --disable-debug-info \
+                  --disable-docs \
+                  --disable-fdt \
+                  --disable-plugins \
+                  --disable-rust \
+                  --enable-gnutls \
+                  --enable-hmp \
+                  --enable-kvm \
+                  --enable-linux-io-uring \
+                  --enable-tpm \
+                  --enable-vhost-kernel \
+                  --with-pkgversion="iouring_hang-$revision"
+              if ! grep -Ex "#define CONFIG_LINUX_IO_URING( 1)?" build/config-host.h; then
+                  echo "QEMU was configured without Linux io_uring support" >&2
+                  exit 1
+              fi
+              build/pyvenv/bin/meson compile -C build qemu-system-x86_64
+              # Keep the executable alongside its QEMU firmware bundle. The systemd Meson
+              # image target already records $out in ExtraSearchPaths.
+              ln -s qemu-src/build/qemu-system-x86_64 "$out/qemu-system-x86_64"
+          '
+
+      - name: Build image
+        run: sudo mkosi box -- meson compile -C build mkosi
 
       - name: Build image directory
         if: inputs.coco == 1
@@ -226,7 +226,6 @@ jobs:
           test -z "$(sudo git -C pkg/* status --porcelain)"
 
       - name: Run integration tests
-        id: integration
         run: |
           if [[ "$(sudo mkosi box -- meson test --help)" == *"--max-lines"* ]]; then
               MAX_LINES=(--max-lines 300)
@@ -247,10 +246,6 @@ jobs:
                 TEST_PREFER_QEMU="${{ inputs.vm || 0 }}" \
                 TEST_NO_QEMU="${{ inputs.no_qemu || 0 }}" \
                 TEST_NO_KVM="${{ inputs.no_kvm || 0 }}" \
-                TEST_TIMEOUT_MULTIPLIER="${timeout_multiplier:-1}" \
-                TEST_TPM_TIMING="$TEST_TPM_TIMING" \
-                TEST_QMP_PROBE_ARM="${arm:-}" \
-                TEST_QEMU_FDMON="${fdmon:-}" \
                 TEST_RUNNER="${{ inputs.runner || 'ubuntu-24.04' }}" \
                 TEST_MKOSI_ARGS="${{ inputs.coco == 1 && '--format=directory --output-dir=build/mkosi.output.dir' || '' }}" \
                 TEST_BIND_DIRS="${{ inputs.coco == 1 && '/var/lib/snp-certs' || '' }}" \
@@ -263,89 +258,37 @@ jobs:
                 --print-errorlogs \
                 --no-stdsplit \
                 --num-processes "$(( $(nproc) > 1 ? $(nproc) - 1 : 1 ))" \
-                "${MAX_LINES[@]}" "$@"
+                "${MAX_LINES[@]}" ${{ inputs.tests }}
           }
 
-          if [[ "${{ inputs.capture_stall }}" != true ]]; then
-              run_tests ${{ inputs.tests }}
-              exit
-          fi
-          if [[ "${{ inputs.no_qemu }}" == 1 || "${{ inputs.no_kvm }}" == 1 ]]; then
-              run_tests --logbase=test86-once TEST-86-MULTI-PROFILE-UKI
+          if [[ "$TEST_FIXED_QEMU" != 1 ]]; then
+              run_tests
               exit
           fi
 
-          set -o pipefail
-          can_trace=$TEST_TPM_TIMING
-          can_compare=${TEST_FDMON_PAIR:-0}
-          modes=(no-io-uring auto)
+          revision=$(sudo git -C build/qemu-src rev-parse HEAD)
+          version=$(sudo mkosi box -- mkosi --ephemeral=yes --register=no --runtime-build-sources=no \
+              --runtime-network=none --vsock=no --tpm=no --console=native --qemu-args=--version vm)
+          echo "$version"
+          if [[ "$version" != *"(iouring_hang-$revision)"* ]]; then
+              echo "::error::mkosi did not select the locally built QEMU $revision"
+              exit 1
+          fi
           for ((attempt=1; attempt <= 50 && SECONDS < 3*60*60; attempt++)); do
-              arm=none
-              fdmon=
-              TEST_TPM_TIMING=0
-              # Verify the fallback on the very first comparison boot. Keep a native boot every
-              # third iteration and reverse the order of the comparison boots each round.
-              slot=$(((attempt - 1) % 3))
-              if ((slot < 2)) && [[ "$can_compare" == 1 ]]; then
-                  fdmon=${modes[slot]}
-                  if [[ "$can_trace" == 1 ]]; then
-                      arm=capture
-                      TEST_TPM_TIMING=1
-                  fi
-              fi
-              result=0
-              logbase="test86-$arm-${fdmon:-native}-$attempt"
-              echo "TEST-86 attempt $attempt: arm=$arm fdmon=${fdmon:-native}"
-              run_tests --logbase="$logbase" TEST-86-MULTI-PROFILE-UKI || result=$?
-              log="build/meson-logs/$logbase-integration.txt"
-              if [[ -n "$fdmon" ]]; then
-                  verify=0
-                  sudo cat "$log" | python3 tools/qemu_monitor.py --verify-fdmon "$fdmon" /dev/stdin || verify=$?
-                  case "$verify" in
-                      0) ;;
-                      77) echo "::notice::Both backends lack io_uring; continuing with native boots only"
-                          can_compare=0 ;;
-                      *) echo "::error::Invalid $fdmon control in $log; stopping the comparison"
-                         exit "$((result != 0 ? result : verify))" ;;
-                  esac
-              elif ! sudo cat "$log" | python3 tools/qemu_monitor.py --report-probe-trial /dev/stdin; then
-                  echo "::warning::Incomplete passive diagnostics; see the Meson log"
-              fi
-              if [[ "$arm" == capture ]]; then
-                  trace="build/meson-logs/$logbase-tpm.log"
-                  report=0
-                  if sudo mv build/meson-logs/TEST-86-MULTI-PROFILE-UKI*-tpm-timing.log "$trace"; then
-                      sudo cat "$log" "$trace" |
-                          python3 tools/qemu_monitor.py --report-stall-capture /dev/stdin || report=$?
-                  else
-                      report=1
-                  fi
-                  if ((report == 78)); then
-                      echo "::error::Trace contradicts the $fdmon control in $log; stopping the comparison"
-                      exit "$((result != 0 ? result : report))"
-                  elif ((report != 0 && report != 77)); then
-                      echo "::warning::Incomplete TPM diagnostics; retaining logs and continuing untraced"
-                      can_trace=0
-                  fi
-              fi
-              if ((result != 0)); then exit "$result"; fi
-              if ((slot == 2)); then modes=("${modes[1]}" "${modes[0]}"); fi
+              echo "TEST-86 attempt $attempt with QEMU $revision"
+              run_tests
           done
 
-      - name: Fix test log ownership
-        if: ${{ !cancelled() && (failure() || inputs.capture_stall) }}
+      - name: Fix journal ownership
+        if: failure()
         run: sudo chown -R "$(id -u):$(id -g)" build/test/journal build/meson-logs || true
 
-      - name: Resolve sampled EFI program counters
-        if: failure() && steps.integration.outcome == 'failure' && !inputs.capture_stall
-        run: python3 tools/qemu_monitor.py --resolve-efi-pcs build/meson-logs/testlog-integration.txt
-
-      - name: Archive test evidence
+      - name: Archive failed test journals
         uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && (failure() || inputs.capture_stall) }}
+        if: failure()
         with:
-          name: ci-${{ github.workflow }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.distro }}-${{ inputs.release }}-${{ inputs.runner || 'ubuntu-24.04' }}-${{ inputs.capture_stall && 'stall-capture' || 'failed-test-journals' }}
+          name: ci-${{ github.workflow }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.distro }}-${{ inputs.release }}-${{ inputs.runner || 'ubuntu-24.04' }}-failed-test-journals
           path: |
             build/test/journal/*.journal
-            build/meson-logs/${{ steps.integration.outcome == 'success' && 'test86-*' || '*' }}
+            build/meson-logs/*
           retention-days: 7

@@ -5,11 +5,9 @@
 
 import argparse
 import base64
-import contextlib
 import dataclasses
 import datetime
 import json
-import math
 import os
 import re
 import shlex
@@ -20,11 +18,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
-from collections.abc import Iterator
 from pathlib import Path
 from types import FrameType
-from typing import BinaryIO, NoReturn, Optional
+from typing import NoReturn, Optional
 
 # Journal MESSAGE_ID under which the per-subtest results are logged.
 # Keep in sync with test/units/test-control.sh.
@@ -517,381 +513,6 @@ def statfs(path: Path) -> str:
     ).stdout.strip()
 
 
-def vm_processes(mkosi_pid: int) -> Iterator[tuple[Path, str]]:
-    # Other integration tests may be running their own VMs. Only inspect this mkosi process tree.
-    pending = [Path(f'/proc/{mkosi_pid}')]
-    while pending:
-        proc = pending.pop()
-        for children in proc.glob('task/*/children'):
-            try:
-                pending.extend(Path('/proc') / pid for pid in children.read_text().split())
-            except (FileNotFoundError, ProcessLookupError):
-                continue  # The thread exited, but the process may still be there.
-            except OSError as e:
-                print(f'Could not read {children}: {e}', file=sys.stderr)
-        try:
-            exe = (proc / 'exe').readlink().name
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # Exited while walking the tree.
-        except OSError as e:
-            print(f'Could not inspect {proc}: {e}', file=sys.stderr)
-            continue
-        if exe.startswith('qemu-system-') or exe in ('qemu-kvm', 'swtpm'):
-            yield proc, exe
-
-
-def dump_vm_stacks(mkosi_pid: int) -> None:
-    found = False
-    for proc, exe in vm_processes(mkosi_pid):
-        found = True
-        print(f'Host thread stacks for {exe} (PID {proc.name}):', file=sys.stderr)
-        try:
-            subprocess.run(
-                [
-                    'gdb', '--nx', '--batch', '-iex', 'set auto-load off',
-                    '-ex', 'set print frame-arguments none', '-ex', f'attach {proc.name}',
-                    '-ex', 'thread apply all bt 20', '-ex', 'detach',
-                ],
-                env=os.environ | {'DEBUGINFOD_URLS': ''},
-                stdout=sys.stderr,
-                timeout=15,
-                check=True,
-            )  # fmt: skip
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f'Could not collect {exe} backtrace: {e}', file=sys.stderr)
-            for task in sorted((proc / 'task').glob('*')):
-                try:
-                    comm = (task / 'comm').read_text().strip()
-                    wchan = (task / 'wchan').read_text().strip()
-                    print(f'TID {task.name} ({comm}): wchan={wchan}', file=sys.stderr)
-                    print((task / 'stack').read_text().rstrip(), file=sys.stderr)
-                except OSError as err:
-                    print(f'Could not read thread state for {task}: {err}', file=sys.stderr)
-
-    if not found:
-        print(f'No QEMU or swtpm process found below mkosi PID {mkosi_pid}', file=sys.stderr)
-
-
-def report_ring_fds(proc: Path) -> None:
-    rings = epolls = 0
-    for fd in (proc / 'fd').iterdir():
-        try:
-            target = str(fd.readlink())
-            if target == 'anon_inode:[eventpoll]':
-                epolls += 1
-            elif target == 'anon_inode:[io_uring]':
-                rings += 1
-                # Do not dump CQE contents or registered buffers. Head/tail show whether QEMU
-                # has unconsumed completions while its main thread is sleeping.
-                positions = [
-                    s
-                    for s in (proc / 'fdinfo' / fd.name).read_text().splitlines()
-                    if s.partition(':')[0]
-                    in ('SqHead', 'SqTail', 'CqHead', 'CqTail', 'CachedSqHead', 'CachedCqTail')
-                ]
-                print(f'QEMU ring fd={fd.name}: {", ".join(positions)}', file=sys.stderr)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-    print(f'QEMU poll descriptors: io_uring={rings} eventpoll={epolls}', file=sys.stderr)
-
-
-def capture_thread_state(mkosi_pid: int, notifier: Optional[tuple[int, int]] = None) -> bool:
-    # Unlike a debugger attach, procfs does not stop or signal these threads.
-    seen = set()
-    for proc, exe in vm_processes(mkosi_pid):
-        if exe != 'swtpm':
-            try:
-                report_ring_fds(proc)
-            except OSError as e:
-                print(f'Could not inspect QEMU poll descriptors for {proc}: {e}', file=sys.stderr)
-        if notifier and int(proc.name) == notifier[0] and notifier[1] >= 0:
-            fdinfo = proc / 'fdinfo' / str(notifier[1])
-            try:
-                counters = [line for line in fdinfo.read_text().splitlines() if line.startswith('eventfd-')]
-                print(
-                    f'TPM notifier fd={notifier[1]}: {", ".join(counters) or "not an eventfd"}',
-                    file=sys.stderr,
-                )
-            except OSError as e:
-                print(f'Could not read TPM notifier {fdinfo}: {e}', file=sys.stderr)
-        for task in sorted((proc / 'task').glob('*')):
-            try:
-                comm = (task / 'comm').read_text().strip()
-                stat = (task / 'stat').read_text().rsplit(') ', 1)[1].split()
-                wchan = (task / 'wchan').read_text().strip()
-                print(
-                    f'{exe}[{proc.name}] TID {task.name} ({comm}): state={stat[0]} wchan={wchan} '
-                    f'utime_ticks={stat[11]} stime_ticks={stat[12]}',
-                    file=sys.stderr,
-                )
-                seen.add('swtpm' if exe == 'swtpm' else 'qemu')
-                print(
-                    f'  schedstat (runtime_ns wait_ns timeslices): {(task / "schedstat").read_text().strip()}',
-                    file=sys.stderr,
-                )
-                print((task / 'stack').read_text().rstrip(), file=sys.stderr)
-            except OSError as e:
-                print(f'Could not read {exe} thread state from {task}: {e}', file=sys.stderr)
-    if seen != {'qemu', 'swtpm'}:
-        print(
-            f'Incomplete thread snapshot below mkosi PID {mkosi_pid}: found {sorted(seen)}', file=sys.stderr
-        )
-        return False
-    return True
-
-
-def diagnose_vm_boot(proc: subprocess.Popen[bytes], monitor: Path, reason: str) -> None:
-    timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
-    print(f'{timestamp}: {reason}; collecting VM diagnostics.', file=sys.stderr, flush=True)
-    probe = Path(__file__).resolve().parents[2] / 'tools/qemu_monitor.py'
-    for sample in (1, 2):
-        print(f'QEMU monitor sample {sample}:', file=sys.stderr)
-        try:
-            # Reserve the last 3s of the 10s budget to resume a VM if the probe was killed while sampling.
-            subprocess.run([sys.executable, probe, monitor], stdout=sys.stderr, timeout=7, check=True)
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f'Could not collect QEMU monitor sample {sample}: {e}', file=sys.stderr)
-            try:
-                subprocess.run(
-                    [sys.executable, probe, '--resume-if-needed', monitor],
-                    stdout=sys.stderr,
-                    timeout=3,
-                    check=True,
-                )
-            except (OSError, subprocess.SubprocessError) as resume_error:
-                print(
-                    f'Could not restore QEMU run state after sample {sample}; VM may still be paused: {resume_error}',
-                    file=sys.stderr,
-                )
-        if sample == 1:
-            try:
-                proc.wait(timeout=5)
-                return  # The VM exited between samples.
-            except subprocess.TimeoutExpired:
-                pass
-
-    # Attaching a debugger stops the threads, so do this after both PC samples, even if QMP was stuck.
-    dump_vm_stacks(proc.pid)
-
-
-def qemu_pid_for_monitor(mkosi_pid: int, monitor: Path) -> Optional[int]:
-    # The unique argument distinguishes the VM from mkosi's short-lived QEMU version/feature checks.
-    # Use the PID in our namespace, without opening the QMP socket to inspect its peer.
-    argument = os.fsencode(f'unix:{monitor},server=on,wait=off')
-    for child, exe in vm_processes(mkosi_pid):
-        if exe not in ('qemu-system-x86_64', 'qemu-kvm'):
-            continue
-        try:
-            if argument in (child / 'cmdline').read_bytes().split(b'\0'):
-                return int(child.name)
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-    return None
-
-
-def find_qemu_pid(proc: subprocess.Popen[bytes], monitor: Path) -> int:
-    deadline = time.monotonic() + 60
-    while proc.poll() is None and time.monotonic() < deadline:
-        if (pid := qemu_pid_for_monitor(proc.pid, monitor)) is not None:
-            return pid
-        time.sleep(0.05)
-    raise ProcessLookupError(
-        f'No QEMU with monitor {monitor} below mkosi PID {proc.pid} (status {proc.poll()})'
-    )
-
-
-@contextlib.contextmanager
-def tpm_timing_trace(
-    proc: subprocess.Popen[bytes], monitor: Path, log: Path
-) -> Iterator[Optional[BinaryIO]]:
-    probe = Path(__file__).resolve().parents[2] / 'tools/qemu_monitor.py'
-    try:
-        with log.open('w') as out:
-            pid = find_qemu_pid(proc, monitor)
-            tracer = subprocess.Popen(
-                [sys.executable, probe, '--trace-tpm', str(pid)], stdout=out, stderr=out
-            )
-    except OSError as e:
-        print(f'Could not start TPM TIS tracing; continuing without timings: {e}', file=sys.stderr)
-        yield None
-        return
-
-    print(f'TPM TIS timing log: {log}', file=sys.stderr)
-    try:
-        with log.open('rb') as records:
-            yield records
-    finally:
-        tracer.send_signal(signal.SIGINT)
-        try:
-            rc = tracer.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            print('TPM tracer did not exit; killing it, timing log may be incomplete', file=sys.stderr)
-            tracer.kill()
-            rc = tracer.wait()
-        if rc not in (0, -signal.SIGINT):
-            print(f'TPM tracer exited with status {rc}; see {log} for details', file=sys.stderr)
-
-
-def guest_journal_cursor(journal_file: Path) -> bytes:
-    # journal-remote preallocates the file. The tail cursor changes with each entry, even within
-    # one boot, and remains distinguishable when guest monotonic time restarts at a reboot.
-    if not journal_file.exists():
-        return b''
-    return subprocess.check_output(
-        ['journalctl', '--file', journal_file, '-qn0', '--show-cursor'], timeout=5
-    )
-
-
-def overdue_tpm_returns(records: BinaryIO) -> Iterator[tuple[int, int, int]]:
-    while line := records.readline():
-        if not line.endswith(b'\n'):
-            records.seek(-len(line), os.SEEK_CUR)
-            break
-        if m := re.match(rb'TPM overdue return_ns=(\d+) .* pid=(\d+) notifier_fd=(-?\d+) ', line):
-            yield int(m[1]), int(m[2]), int(m[3])
-
-
-def wait_for_probe_trial(
-    proc: subprocess.Popen[bytes],
-    monitor: Path,
-    journal_file: Path,
-    arm: str,
-    started: Optional[float] = None,
-    records: Optional[BinaryIO] = None,
-) -> int:
-    if started is None:
-        started = time.monotonic()
-    idle_since = started
-    next_poll = started + 5
-    startup_snapshot = False
-    last_cursor = b''
-    stage = 0
-    probe = Path(__file__).resolve().parents[2] / 'tools/qemu_monitor.py'
-
-    def mark(event: str) -> None:
-        # Firmware can leave a partial console line. Keep each host marker on its own line in the log.
-        sys.stderr.write(f'\nQMP-TRIAL {arm} {time.monotonic() - started:.3f} {event}\n')
-        sys.stderr.flush()
-
-    def snapshot(reason: str, notifier: Optional[tuple[int, int]] = None) -> None:
-        mark(f'host snapshot begin {reason} monotonic_ns={time.monotonic_ns()}')
-        complete = capture_thread_state(proc.pid, notifier)
-        mark(f'host snapshot end {reason} complete={int(complete)} monotonic_ns={time.monotonic_ns()}')
-
-    mark('start')
-    if mode := os.getenv('TEST_QEMU_FDMON'):
-        mark(f'fdmon expected={mode}')
-    fds_reported = False
-    try:
-        while True:
-            try:
-                status = proc.wait(timeout=0.5 if records is not None else 5)
-                mark(f'VM exited status={status}')
-                return status
-            except subprocess.TimeoutExpired:
-                pass
-
-            if records is not None:
-                for returned, pid, fd in overdue_tpm_returns(records):
-                    snapshot(f'return_ns={returned}', (pid, fd))
-                if time.monotonic() < next_poll:
-                    continue
-                next_poll = time.monotonic() + 5
-
-            mark('poll')
-            if arm in ('none', 'capture') and not fds_reported and monitor.is_socket():
-                try:
-                    if (qemu_pid := qemu_pid_for_monitor(proc.pid, monitor)) is not None:
-                        report_ring_fds(Path(f'/proc/{qemu_pid}'))
-                        fds_reported = True
-                except OSError as e:
-                    print(f'Could not inspect QEMU poll descriptors: {e}', file=sys.stderr)
-                    fds_reported = True
-            try:
-                cursor = guest_journal_cursor(journal_file)
-            except (OSError, subprocess.SubprocessError) as e:
-                mark(f'cursor unavailable: {e}')
-                # Do not intervene on the basis of an unreadable journal.
-                continue
-
-            now = time.monotonic()
-            if cursor and cursor != last_cursor:
-                if not last_cursor or stage:
-                    mark(f'journal advanced after {now - idle_since:.3f}s')
-                last_cursor, idle_since, stage = cursor, now, 0
-                continue
-
-            if (
-                arm in ('none', 'capture')
-                and not last_cursor
-                and not startup_snapshot
-                and now - started >= 30
-            ):
-                # This also covers a stall before BPF attached or before any TPM command was submitted.
-                snapshot('startup_idle')
-                startup_snapshot = True
-            if stage == 2 or now - idle_since < (stage + 1) * 120:
-                continue
-            if (rc := proc.poll()) is not None:
-                return rc
-
-            stage += 1
-            if arm in ('none', 'capture'):
-                # The original zero-journal hang may precede any observed TPM request. Keep this
-                # fallback, but don't open the monitor: even a status query can mask the delay.
-                mark(f'checkpoint stage={stage} action=none idle={now - idle_since:.3f}s')
-                snapshot(f'journal_idle_stage={stage}')
-                continue
-
-            action = 'status' if stage == 1 else arm
-            which = f'stage={stage} action={action}'
-            mark(f'probe begin {which} idle={now - idle_since:.3f}s')
-            try:
-                reply = subprocess.check_output(
-                    [sys.executable, probe, '--idle-probe', action, monitor], text=True, timeout=5
-                )
-            except (OSError, subprocess.SubprocessError) as e:
-                mark(f'probe failed {which}: {e}')
-            else:
-                mark(f'probe end {which} {reply.strip()}')
-    finally:
-        mark('end')
-
-
-def wait_with_vm_diagnostics(
-    proc: subprocess.Popen[bytes], monitor: Path, journal_file: Path, deadline: Optional[float]
-) -> int:
-    last_cursor = b''
-    idle_since: Optional[float] = time.monotonic()
-    # Two 10s QMP probes, a 5s gap and two 15s GDB calls. Allow another 10s for polling and reading the cursor.
-    final_at = deadline - 65 if deadline is not None else None
-    while True:
-        try:
-            return proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-
-        cursor = b''
-        try:
-            cursor = guest_journal_cursor(journal_file)
-        except (OSError, subprocess.SubprocessError) as e:
-            print(f'Could not check the guest journal: {e}', file=sys.stderr)
-
-        now = time.monotonic()
-        if cursor and cursor != last_cursor:
-            last_cursor = cursor
-            idle_since = now
-        if final_at is not None and now >= final_at:
-            if proc.poll() is None:
-                diagnose_vm_boot(proc, monitor, 'Final snapshot before Meson timeout')
-            return proc.wait()  # Meson still owns the timeout and the verdict.
-        if idle_since is not None and now - idle_since >= 120:
-            if (rc := proc.poll()) is not None:
-                return rc
-            diagnose_vm_boot(proc, monitor, 'No new guest journal entry observed for 2 minutes')
-            idle_since = None  # Only sample once per stall. New entries rearm the watchdog.
-
-
 INTERRUPTED = False
 
 
@@ -905,7 +526,6 @@ def onsignal(signal: int, frame: Optional[FrameType]) -> None:
 
 
 def main() -> None:
-    started = time.monotonic()
     signal.signal(signal.SIGINT, onsignal)
     signal.signal(signal.SIGTERM, onsignal)
     signal.signal(signal.SIGHUP, onsignal)
@@ -920,14 +540,6 @@ def main() -> None:
     parser.add_argument('--firmware', required=True)
     parser.add_argument('--slow', action=argparse.BooleanOptionalAction)
     parser.add_argument('--vm', action=argparse.BooleanOptionalAction)
-    parser.add_argument(
-        '--vm-boot-diagnostics',
-        action=argparse.BooleanOptionalAction,
-        help='collect EFI and VM diagnostics on journal inactivity and before the test timeout',
-    )
-    parser.add_argument(
-        '--test-timeout', type=int, default=0, help='base Meson timeout in seconds for VM diagnostics'
-    )
     parser.add_argument('--exit-code', required=True, type=int)
     parser.add_argument('--coredump-exclude-regex', required=True)
     parser.add_argument('--sanitizer-exclude-regex', required=True)
@@ -941,18 +553,6 @@ def main() -> None:
     parser.add_argument('--hide-hypervisor', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('mkosi_args', nargs='*')
     args = parser.parse_args()
-
-    deadline = None
-    if args.vm_boot_diagnostics and args.test_timeout > 0:
-        # Meson applies --timeout-multiplier in the parent and doesn't export the resulting deadline.
-        try:
-            multiplier = float(os.getenv('TEST_TIMEOUT_MULTIPLIER', '1'))
-        except ValueError as e:
-            parser.error(f'Invalid TEST_TIMEOUT_MULTIPLIER: {e}')
-        if not math.isfinite(multiplier):
-            parser.error('TEST_TIMEOUT_MULTIPLIER must be finite')
-        if multiplier > 0:
-            deadline = started + args.test_timeout * multiplier
 
     if not args.mkosi:
         args.mkosi = shutil.which('mkosi')
@@ -1009,27 +609,6 @@ def main() -> None:
         exit(1)
 
     name = args.name + (f'-{i}' if (i := os.getenv('MESON_TEST_ITERATION')) else '')
-    arm = os.getenv('TEST_QMP_PROBE_ARM') or None
-    fdmon = os.getenv('TEST_QEMU_FDMON') or None
-    if fdmon and (
-        fdmon not in ('auto', 'no-io-uring')
-        or arm not in ('none', 'capture')
-        or summary.architecture != 'x86-64'
-    ):
-        parser.error('TEST_QEMU_FDMON requires auto or no-io-uring and an x86-64 none/capture trial')
-    if arm is not None:
-        if arm not in ('none', 'status', 'pc', 'capture'):
-            parser.error('TEST_QMP_PROBE_ARM must be none, status, pc or capture')
-        if not (args.vm and args.vm_boot_diagnostics) or interactive:
-            parser.error('QMP probe trials require a non-interactive diagnostic VM')
-        if (arm == 'capture') != (os.getenv('TEST_TPM_TIMING') == '1'):
-            parser.error('TEST_TPM_TIMING=1 is required for capture and incompatible with the other arms')
-        if arm == 'capture' and not (args.tpm and summary.architecture == 'x86-64'):
-            parser.error('The stall capture requires an x86-64 VM with a TPM')
-        if int(os.getenv('TEST_NO_KVM', '0')):
-            parser.error('QMP probe trials require KVM')
-    # Keep a failed control journal when the treatment is run next, without changing the VM identity.
-    journal_name = f'{name}-{arm}.journal' if arm else f'{name}.journal'
 
     dropin = textwrap.dedent(
         '''\
@@ -1077,9 +656,9 @@ def main() -> None:
         else:
             tmp = Path('/tmp')
 
-        journal_file = tmp / 'systemd-integration-tests/journal' / journal_name
+        journal_file = tmp / f'systemd-integration-tests/journal/{name}.journal'
     else:
-        journal_file = (args.meson_build_dir / 'test/journal' / journal_name).absolute()
+        journal_file = (args.meson_build_dir / f'test/journal/{name}.journal').absolute()
 
     journal_file.unlink(missing_ok=True)
 
@@ -1274,7 +853,6 @@ def main() -> None:
         '--credential', f"journal.storage={'persistent' if interactive else args.storage}",
         *(['--runtime-build-sources=no', '--register=no'] if not interactive else []),
         *test_mkosi_args,
-        *(['--kvm=yes'] if arm else []),
         *vm_images_mkosi_args,
         'vm' if vm else 'boot',
         *(
@@ -1304,54 +882,19 @@ def main() -> None:
         ),
     ]  # fmt: skip
 
-    def run_test() -> subprocess.CompletedProcess[bytes]:
-        # All test output goes to stderr: stdout is reserved for machine-readable results.
-        if not (vm and args.vm_boot_diagnostics) or interactive:
-            return subprocess.run(cmd, stdout=sys.stderr)
-
-        # Keep the Unix socket path short and private to this attempt.
-        with tempfile.TemporaryDirectory(dir='/tmp', prefix='vm-boot-') as tmp:
-            monitor = Path(tmp) / 'qmp'
-            qemu_args = f'-qmp unix:{monitor},server=on,wait=off -d cpu_reset'
-            if summary.architecture in ('x86', 'x86-64', 'arm', 'arm64'):
-                qemu_args += ' -smbios type=11,value=io.systemd.stub.debug-image-map=1'
-            vm_cmd = [cmd[0], f'--qemu-args={qemu_args}', *cmd[1:]]
-            launched = time.monotonic()
-            with subprocess.Popen(vm_cmd, stdout=sys.stderr) as proc:
-                try:
-                    trace = (
-                        args.tpm and summary.architecture == 'x86-64' and os.getenv('TEST_TPM_TIMING') == '1'
-                    )
-                    log = args.meson_build_dir / 'meson-logs' / f'{name}-tpm-timing.log'
-                    with (
-                        tpm_timing_trace(proc, monitor, log)
-                        if trace
-                        else contextlib.nullcontext(None) as records
-                    ):
-                        if arm:
-                            return subprocess.CompletedProcess(
-                                vm_cmd,
-                                wait_for_probe_trial(proc, monitor, journal_file, arm, launched, records),
-                            )
-                        return subprocess.CompletedProcess(
-                            vm_cmd, wait_with_vm_diagnostics(proc, monitor, journal_file, deadline)
-                        )
-                except KeyboardInterrupt:
-                    proc.kill()
-                    raise
-
     try:
-        result = run_test()
+        # All test output goes to stderr: stdout is reserved for machine-readable results.
+        result = subprocess.run(cmd, stdout=sys.stderr)
 
         # On Debian/Ubuntu we get a lot of random QEMU crashes. Retry once, and then skip if it fails again.
-        if arm != 'capture' and args.vm and result.returncode == 247 and args.exit_code != 247:
+        if args.vm and result.returncode == 247 and args.exit_code != 247:
             if journal_file:
                 journal_file.unlink(missing_ok=True)
             print(
                 f'Test {args.name} failed due to QEMU crash (error 247), retrying...',
                 file=sys.stderr,
             )
-            result = run_test()
+            result = subprocess.run(cmd, stdout=sys.stderr)
             if args.vm and result.returncode == 247 and args.exit_code != 247:
                 exit_skip(args.tap, f'Test {args.name} failed due to QEMU crash (error 247), ignoring')
             print(
@@ -1387,7 +930,7 @@ def main() -> None:
     ):
         journal_file.unlink(missing_ok=True)
     elif os.getenv('TEST_JOURNAL_USE_TMP', '0') == '1' and journal_file.exists():
-        dst = args.meson_build_dir / 'test/journal' / journal_name
+        dst = args.meson_build_dir / f'test/journal/{name}.journal'
         dst.parent.mkdir(parents=True, exist_ok=True)
         journal_file = Path(shutil.move(journal_file, dst))
 
@@ -1407,10 +950,11 @@ def main() -> None:
             wf = os.environ['GITHUB_WORKFLOW']
             iter = os.environ['GITHUB_RUN_ATTEMPT']
             runner = os.environ['TEST_RUNNER']
-            suffix = 'stall-capture' if arm in ('capture', 'none') else 'failed-test-journals'
-            artifact = f'ci-{wf}-{id}-{iter}-{summary.distribution}-{summary.release}-{runner}-{suffix}'
+            artifact = (
+                f'ci-{wf}-{id}-{iter}-{summary.distribution}-{summary.release}-{runner}-failed-test-journals'
+            )
             ops += [f'gh run download {id} --name {artifact} -D ci/{artifact}']
-            journal_file = Path(f'ci/{artifact}/test/journal/{journal_name}')
+            journal_file = Path(f'ci/{artifact}/test/journal/{name}.journal')
 
         ops += [f'journalctl --file {journal_file} --no-hostname -o short-monotonic -u {args.unit} -p info']
 
